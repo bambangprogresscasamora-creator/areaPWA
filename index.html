@@ -1,0 +1,646 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Editable Areas — IndexedDB Storage</title>
+
+  <meta name="theme-color" content="#2563eb">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Editable Areas">
+  <link rel="manifest" href="manifest.json">
+
+  <style>
+    :root{
+      --bg:#f7fafc; --card:#ffffff; --muted:#6b7280; --accent:#2563eb;
+      --accent-strong:#1e40af; --danger:#ef4444;
+    }
+    *{box-sizing:border-box}
+    body{
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+      margin: 24px; background:var(--bg); color:#111827;
+    }
+    .container{max-width:1080px; margin:0 auto;}
+    header{display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px;}
+    .card{
+      background:var(--card);
+      border-radius:12px;
+      box-shadow:0 6px 18px rgba(15,23,42,0.06);
+      padding:16px;
+      margin-bottom:14px;
+    }
+    h1{font-size:1.15rem; margin:0;}
+    .top-controls{display:flex; gap:8px; align-items:center; flex-wrap:wrap;}
+    button{
+      background:#fff; border:1px solid #e6e9ee; padding:8px 12px; border-radius:8px; cursor:pointer;
+      font-size:0.95rem;
+    }
+    button.primary{background:var(--accent); color:white; border-color:transparent;}
+    button.danger{background:#fff0f0;border-color:#fecaca;}
+    .toolbar{display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;}
+    input[type="text"]{
+      padding:8px 10px; border-radius:8px; border:1px solid #e6e9ee; font-size:0.95rem;
+    }
+    .editable{
+      min-height:160px;
+      padding:12px;
+      border-radius:10px;
+      border:2px solid rgba(37,99,235,0.12);
+      background:#fcfdff;
+      outline:none;
+      white-space:pre-wrap;
+      overflow:auto;
+      margin-top:6px;
+      transition:border-color 0.2s ease;
+    }
+    .editable:focus{border-color:#1e3a8a;}
+    .muted{color:var(--muted); font-size:0.9rem;}
+    .note{font-size:0.9rem; color:var(--muted); margin-top:8px;}
+    .small{font-size:0.85rem; padding:6px 8px;}
+    .status{font-size:0.9rem;color:var(--muted); margin-top:8px;}
+    .dot{width:10px;height:10px;border-radius:50%;display:inline-block;background:#cbd5e1;margin-right:8px;}
+    .dot.saving{background:#f59e0b;}
+    .dot.saved{background:#10b981;}
+    .dot.warn{background:#f97316;}
+    .storage-meta{
+      display:grid;
+      grid-template-columns:repeat(auto-fit,minmax(180px,1fr));
+      gap:10px;
+      margin-top:12px;
+    }
+    .meta-box{
+      background:#f8fafc;
+      border:1px solid #e5e7eb;
+      border-radius:10px;
+      padding:10px 12px;
+    }
+    .meta-box strong{display:block; font-size:0.88rem; margin-bottom:4px;}
+    .meta-box span{font-size:0.95rem;}
+    @media (max-width:720px){header{flex-direction:column;align-items:flex-start;gap:8px}}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Editable Areas — IndexedDB Storage</h1>
+        <div class="muted">Data otomatis disimpan di IndexedDB browser. Backup tetap bisa via export JSON.</div>
+      </div>
+      <div class="top-controls">
+        <button id="addAreaBtn" class="primary">+ Tambah Area</button>
+        <button id="exportBtn">Export</button>
+        <button id="importBtn">Import</button>
+        <button id="clearAllBtn" class="danger">Hapus Semua Area</button>
+        <input id="importFileInput" type="file" accept="application/json" hidden />
+      </div>
+    </header>
+
+    <div class="card">
+      <div class="muted">Status penyimpanan</div>
+      <div id="storageMeta" class="storage-meta">
+        <div class="meta-box">
+          <strong>Mesin penyimpanan</strong>
+          <span>IndexedDB</span>
+        </div>
+        <div class="meta-box">
+          <strong>Jumlah area</strong>
+          <span id="metaAreaCount">0</span>
+        </div>
+        <div class="meta-box">
+          <strong>Perkiraan ukuran data</strong>
+          <span id="metaUsage">Menghitung...</span>
+        </div>
+        <div class="meta-box">
+          <strong>Estimasi kata</strong>
+          <span id="metaWords">0 kata</span>
+        </div>
+      </div>
+    </div>
+
+    <div id="areasContainer"></div>
+  </div>
+
+  <script>
+    const DB_NAME = 'editable-areas-db';
+    const DB_VERSION = 1;
+    const STORE_NAME = 'areas';
+    const META_STORE = 'meta';
+    const LEGACY_STORAGE_KEY = 'editable-areas-simple-v1';
+
+    const areasContainer = document.getElementById('areasContainer');
+    const addAreaBtn = document.getElementById('addAreaBtn');
+    const exportBtn = document.getElementById('exportBtn');
+    const importBtn = document.getElementById('importBtn');
+    const clearAllBtn = document.getElementById('clearAllBtn');
+    const importFileInput = document.getElementById('importFileInput');
+    const metaAreaCount = document.getElementById('metaAreaCount');
+    const metaUsage = document.getElementById('metaUsage');
+    const metaWords = document.getElementById('metaWords');
+
+    let dbPromise = null;
+
+    function uid(){ return 'a' + Date.now().toString(36) + Math.floor(Math.random()*10000).toString(36); }
+
+    function getDB(){
+      if(dbPromise) return dbPromise;
+      dbPromise = new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, DB_VERSION);
+
+        req.onupgradeneeded = function(event){
+          const db = event.target.result;
+          if(!db.objectStoreNames.contains(STORE_NAME)){
+            db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+          }
+          if(!db.objectStoreNames.contains(META_STORE)){
+            db.createObjectStore(META_STORE, { keyPath: 'key' });
+          }
+        };
+
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('Gagal membuka IndexedDB'));
+      });
+      return dbPromise;
+    }
+
+    async function getAllAreas(){
+      const db = await getDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const store = tx.objectStore(STORE_NAME);
+        const req = store.getAll();
+        req.onsuccess = () => {
+          const result = Array.isArray(req.result) ? req.result : [];
+          result.sort((a, b) => (b.order ?? 0) - (a.order ?? 0));
+          resolve(result);
+        };
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function saveAllAreas(arr){
+      const db = await getDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction([STORE_NAME, META_STORE], 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        const meta = tx.objectStore(META_STORE);
+
+        store.clear();
+        arr.forEach((item, index) => {
+          const safe = {
+            id: item && item.id ? String(item.id) : uid(),
+            title: item && item.title ? String(item.title) : 'Area',
+            html: item && typeof item.html === 'string' ? item.html : '<p></p>',
+            filename: item && item.filename ? String(item.filename) : 'text.txt',
+            locked: item && typeof item.locked === 'boolean' ? item.locked : true,
+            order: typeof item.order === 'number' ? item.order : (arr.length - index)
+          };
+          store.put(safe);
+        });
+
+        meta.put({ key: 'updatedAt', value: new Date().toISOString() });
+
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || new Error('Gagal menyimpan data'));
+      });
+    }
+
+    async function clearDatabase(){
+      const db = await getDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction([STORE_NAME, META_STORE], 'readwrite');
+        tx.objectStore(STORE_NAME).clear();
+        tx.objectStore(META_STORE).put({ key: 'updatedAt', value: new Date().toISOString() });
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || new Error('Gagal menghapus data'));
+      });
+    }
+
+    function getLegacyLocalAreas(){
+      try{
+        const x = localStorage.getItem(LEGACY_STORAGE_KEY);
+        return x ? JSON.parse(x) : [];
+      }catch(e){
+        return [];
+      }
+    }
+
+    function setGlobalStatus(type, text){
+      let statusWrap = document.getElementById('globalStatusWrap');
+      if(!statusWrap){
+        statusWrap = document.createElement('div');
+        statusWrap.id = 'globalStatusWrap';
+        statusWrap.style.display = 'flex';
+        statusWrap.style.alignItems = 'center';
+        statusWrap.style.gap = '8px';
+        const parent = document.querySelector('.container header > div');
+        parent.appendChild(statusWrap);
+      }
+      statusWrap.innerHTML = `<span class="dot ${type==='saving' ? 'saving' : type==='warn' ? 'warn' : 'saved'}"></span><span class="muted">${text}</span>`;
+    }
+
+    function bytesToHuman(bytes){
+      if(!Number.isFinite(bytes) || bytes < 0) return '-';
+      if(bytes < 1024) return bytes + ' B';
+      if(bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+      if(bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+      return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    }
+
+    function stripHtmlToText(html){
+      const div = document.createElement('div');
+      div.innerHTML = html || '';
+      return div.innerText || div.textContent || '';
+    }
+
+    function countWords(text){
+      const cleaned = (text || '').trim();
+      if(!cleaned) return 0;
+      return cleaned.split(/\s+/).filter(Boolean).length;
+    }
+
+    async function updateStorageMeta(){
+      try{
+        const areas = await getAllAreas();
+        metaAreaCount.textContent = String(areas.length);
+
+        const serialized = JSON.stringify(areas);
+        const approxBytes = new Blob([serialized]).size;
+        metaUsage.textContent = bytesToHuman(approxBytes);
+
+        const totalWords = areas.reduce((sum, item) => sum + countWords(stripHtmlToText(item.html)), 0);
+        metaWords.textContent = totalWords.toLocaleString('id-ID') + ' kata';
+
+        if(navigator.storage && navigator.storage.estimate){
+          const est = await navigator.storage.estimate();
+          if(est && typeof est.quota === 'number' && typeof est.usage === 'number'){
+            metaUsage.textContent = `${bytesToHuman(approxBytes)} (browser: ${bytesToHuman(est.usage)} / ${bytesToHuman(est.quota)})`;
+          }
+        }
+      }catch(e){
+        console.warn('meta update failed', e);
+        metaUsage.textContent = 'Tidak tersedia';
+      }
+    }
+
+    function createArea(data){
+      const wrap = document.createElement('div');
+      wrap.className = 'card';
+      wrap.dataset.id = data.id;
+      wrap._data = data;
+
+      const tb = document.createElement('div');
+      tb.className = 'toolbar';
+      tb.innerHTML = `
+        <button class="small toggleBtn">${data.locked ? 'Unlock edit' : 'Lock edit'}</button>
+        <button class="small copyBtn">Copy</button>
+        <button class="small selectBtn">Select All</button>
+        <button class="small clearBtn">Clear</button>
+        <label class="muted" style="margin-left:8px;margin-right:4px;">Nama file:</label>
+        <input class="small fileInput" type="text" value="${(data.filename||'text.txt')}" />
+        <button class="small downloadBtn">Download</button>
+        <button class="small removeBtn">Remove</button>
+      `;
+      wrap.appendChild(tb);
+
+      const editable = document.createElement('div');
+      editable.className = 'editable';
+      editable.contentEditable = (!data.locked).toString();
+      editable.innerHTML = data.html || '<p>Area baru — klik "Unlock edit" untuk mengedit.</p>';
+      wrap.appendChild(editable);
+
+      const st = document.createElement('div');
+      st.className = 'status';
+      st.innerHTML = `<span class="dot ${data.locked ? '' : 'saved'}"></span> <span class="stText">${data.locked ? 'Locked (read-only)' : 'Unlocked — editing enabled'}</span>`;
+      wrap.appendChild(st);
+
+      const toggleBtn = tb.querySelector('.toggleBtn');
+      const copyBtn = tb.querySelector('.copyBtn');
+      const selectBtn = tb.querySelector('.selectBtn');
+      const clearBtn = tb.querySelector('.clearBtn');
+      const fileInput = tb.querySelector('.fileInput');
+      const downloadBtn = tb.querySelector('.downloadBtn');
+      const removeBtn = tb.querySelector('.removeBtn');
+
+      async function persist(silent=false){
+        const arr = await getAllAreas();
+        const idx = arr.findIndex(x => x.id === data.id);
+        data.html = editable.innerHTML;
+        data.filename = (fileInput.value || 'text.txt').trim();
+        data.locked = !!data.locked;
+        if(idx >= 0) arr[idx] = { ...arr[idx], ...data };
+        else arr.unshift(data);
+        await saveAllAreas(arr);
+        await updateStorageMeta();
+        if(!silent){
+          flashStatus(wrap, 'Tersimpan', 'saved');
+          setGlobalStatus('saved', 'Tersimpan di IndexedDB');
+        }
+      }
+
+      function flashStatus(wrap, msg, type='info'){
+        const stText = wrap.querySelector('.stText');
+        const dot = wrap.querySelector('.status .dot');
+        stText.textContent = msg;
+        if(type==='saved'){ dot.className='dot saved'; }
+        else if(type==='saving'){ dot.className='dot saving'; }
+        else if(type==='warn'){ dot.className='dot warn'; }
+        clearTimeout(wrap._timer);
+        wrap._timer = setTimeout(() => {
+          const d = wrap._data;
+          stText.textContent = d.locked ? 'Locked (read-only)' : 'Unlocked — editing enabled';
+          dot.className = d.locked ? 'dot' : 'dot saved';
+        }, 1400);
+      }
+
+      function setLocked(lk){
+        data.locked = !!lk;
+        editable.contentEditable = (!lk).toString();
+        toggleBtn.textContent = lk ? 'Unlock edit' : 'Lock edit';
+        wrap.querySelector('.stText').textContent = lk ? 'Locked (read-only)' : 'Unlocked — editing enabled';
+        persist(true).catch(err => {
+          console.warn(err);
+          flashStatus(wrap, 'Gagal menyimpan', 'warn');
+        });
+      }
+
+      toggleBtn.addEventListener('click', () => {
+        setLocked(!data.locked);
+        if(!data.locked){
+          const range = document.createRange();
+          range.selectNodeContents(editable);
+          range.collapse(false);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          editable.focus();
+        }
+      });
+
+      copyBtn.addEventListener('click', async () => {
+        try{
+          const sel = window.getSelection();
+          let t = '';
+          if(sel && !sel.isCollapsed && editable.contains(sel.anchorNode)) t = sel.toString();
+          if(!t) t = editable.innerText;
+          if(navigator.clipboard) await navigator.clipboard.writeText(t);
+          else {
+            const ta = document.createElement('textarea');
+            ta.value = t;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+          }
+          flashStatus(wrap, 'Teks disalin ✔');
+        }catch(e){
+          flashStatus(wrap, 'Gagal menyalin', 'warn');
+        }
+      });
+
+      selectBtn.addEventListener('click', () => {
+        const r = document.createRange();
+        r.selectNodeContents(editable);
+        const s = window.getSelection();
+        s.removeAllRanges();
+        s.addRange(r);
+        editable.focus();
+        flashStatus(wrap, 'Semua teks dipilih');
+      });
+
+      clearBtn.addEventListener('click', async () => {
+        if(!confirm('Hapus semua teks di area ini?')) return;
+        editable.innerHTML = '';
+        await persist();
+        flashStatus(wrap, 'Area dikosongkan');
+      });
+
+      downloadBtn.addEventListener('click', () => {
+        const txt = editable.innerText.replace(/\u00A0/g, ' ');
+        const name = (fileInput.value || 'text.txt').trim() || 'text.txt';
+        const blob = new Blob([txt], {type:'text/plain;charset=utf-8'});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        flashStatus(wrap, `Diunduh "${name}"`);
+      });
+
+      removeBtn.addEventListener('click', async () => {
+        if(!confirm('Hapus area ini?')) return;
+        const arr = await getAllAreas();
+        const filtered = arr.filter(x => x.id !== data.id);
+        await saveAllAreas(filtered);
+        wrap.remove();
+        await updateStorageMeta();
+        setGlobalStatus('saved', 'Area dihapus dari IndexedDB');
+      });
+
+      fileInput.addEventListener('change', () => {
+        persist().catch(err => {
+          console.warn(err);
+          flashStatus(wrap, 'Gagal menyimpan', 'warn');
+        });
+      });
+
+      editable.addEventListener('input', () => {
+        clearTimeout(wrap._save);
+        const dot = wrap.querySelector('.status .dot');
+        dot.className='dot saving';
+        setGlobalStatus('saving', 'Menyimpan...');
+        wrap._save = setTimeout(() => {
+          persist().catch(err => {
+            console.warn(err);
+            flashStatus(wrap, 'Gagal menyimpan', 'warn');
+            setGlobalStatus('warn', 'Gagal menyimpan ke IndexedDB');
+          });
+        }, 500);
+      });
+
+      editable.addEventListener('keydown', e => {
+        if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's'){
+          e.preventDefault();
+          downloadBtn.click();
+        }
+      });
+
+      return wrap;
+    }
+
+    async function renderAll(){
+      areasContainer.innerHTML = '';
+      const arr = await getAllAreas();
+      arr.forEach(d => {
+        const node = createArea(d);
+        areasContainer.appendChild(node);
+      });
+      await updateStorageMeta();
+    }
+
+    async function addNew(){
+      const arr = await getAllAreas();
+      const d = {
+        id: uid(),
+        title: 'Area',
+        html: '<p>Area baru — klik "Unlock edit" untuk mengedit.</p>',
+        filename: 'text.txt',
+        locked: true,
+        order: (arr[0]?.order ?? arr.length) + 1
+      };
+      arr.unshift(d);
+      await saveAllAreas(arr);
+      await renderAll();
+      setGlobalStatus('saved', 'Area baru ditambahkan');
+      window.scrollTo({top:0, behavior:'smooth'});
+    }
+
+    async function exportAreas(){
+      try{
+        const payload = {
+          app: 'editable-areas-indexeddb',
+          version: 2,
+          exportedAt: new Date().toISOString(),
+          storageEngine: 'IndexedDB',
+          areas: await getAllAreas()
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], {type:'application/json;charset=utf-8'});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        a.href = url;
+        a.download = `editable-areas-indexeddb-backup-${stamp}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setGlobalStatus('saved', 'Export berhasil');
+      }catch(e){
+        console.warn('export failed', e);
+        setGlobalStatus('warn', 'Export gagal');
+      }
+    }
+
+    function normalizeImportedAreas(value){
+      if(Array.isArray(value)) return value;
+      if(value && Array.isArray(value.areas)) return value.areas;
+      return null;
+    }
+
+    async function importAreasFromFile(file){
+      if(!file) return;
+      try{
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        const areas = normalizeImportedAreas(parsed);
+
+        if(!areas) throw new Error('Format file tidak valid');
+
+        const cleaned = areas.map((item, index) => ({
+          id: item && item.id ? String(item.id) : uid() + index,
+          title: item && item.title ? String(item.title) : 'Area',
+          html: item && typeof item.html === 'string' ? item.html : '<p></p>',
+          filename: item && item.filename ? String(item.filename) : 'text.txt',
+          locked: item && typeof item.locked === 'boolean' ? item.locked : true,
+          order: typeof item.order === 'number' ? item.order : (areas.length - index)
+        }));
+
+        if(!confirm(`Import ${cleaned.length} area? Data yang ada sekarang akan diganti.`)) return;
+
+        await saveAllAreas(cleaned);
+        await renderAll();
+        setGlobalStatus('saved', `Import berhasil: ${cleaned.length} area`);
+      }catch(e){
+        console.warn('import failed', e);
+        alert('File import tidak valid atau rusak.');
+        setGlobalStatus('warn', 'Import gagal');
+      }finally{
+        importFileInput.value = '';
+      }
+    }
+
+    async function migrateFromLegacyLocalStorage(){
+      try{
+        const legacy = getLegacyLocalAreas();
+        if(!Array.isArray(legacy) || legacy.length === 0){
+          alert('Tidak ada data localStorage lama yang ditemukan.');
+          return;
+        }
+
+        if(!confirm(`Ditemukan ${legacy.length} area dari localStorage lama. Import ke IndexedDB?`)) return;
+
+        const cleaned = legacy.map((item, index) => ({
+          id: item && item.id ? String(item.id) : uid() + index,
+          title: item && item.title ? String(item.title) : 'Area',
+          html: item && typeof item.html === 'string' ? item.html : '<p></p>',
+          filename: item && item.filename ? String(item.filename) : 'text.txt',
+          locked: item && typeof item.locked === 'boolean' ? item.locked : true,
+          order: typeof item.order === 'number' ? item.order : (legacy.length - index)
+        }));
+
+        await saveAllAreas(cleaned);
+        await renderAll();
+        setGlobalStatus('saved', `Migrasi selesai: ${cleaned.length} area dipindahkan`);
+      }catch(e){
+        console.warn('migration failed', e);
+        setGlobalStatus('warn', 'Migrasi gagal');
+      }
+    }
+
+    addAreaBtn.addEventListener('click', () => addNew().catch(console.error));
+    exportBtn.addEventListener('click', () => exportAreas().catch(console.error));
+    importBtn.addEventListener('click', () => importFileInput.click());
+
+    importFileInput.addEventListener('change', e => {
+      const file = e.target.files && e.target.files[0];
+      importAreasFromFile(file).catch(console.error);
+    });
+
+    clearAllBtn.addEventListener('click', async () => {
+      if(!confirm('Hapus semua area dan data IndexedDB?')) return;
+      await clearDatabase();
+      await renderAll();
+      setGlobalStatus('saved', 'Semua data IndexedDB dihapus');
+    });
+
+    async function init(){
+      if(!window.indexedDB){
+        alert('Browser ini tidak mendukung IndexedDB.');
+        setGlobalStatus('warn', 'IndexedDB tidak didukung browser');
+        return;
+      }
+      await getDB();
+      await renderAll();
+      setGlobalStatus('saved', 'Dimuat dari IndexedDB');
+    }
+
+    init().catch(err => {
+      console.error(err);
+      setGlobalStatus('warn', 'Gagal membuka IndexedDB');
+    });
+
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', async () => {
+        try {
+          await navigator.serviceWorker.register('./service-worker.js');
+          console.log('Service Worker terdaftar');
+        } catch (err) {
+          console.error('Service Worker gagal:', err);
+        }
+      });
+    }
+
+    window._TEXT_PROMPT_DB = {
+      getAllAreas,
+      saveAllAreas,
+      renderAll,
+      exportAreas,
+      importAreasFromFile,
+      migrateFromLegacyLocalStorage
+    };
+  </script>
+</body>
+</html>
